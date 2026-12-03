@@ -70,11 +70,11 @@ def _atomic_write(path, text):
 GameDetails = namedtuple('GameDetails', ['name', 'type', 'display', 'ts_date'])
 
 
-def get_wishlist_appids(steamid):
+def get_wishlist_appids(steamid, get=requests.get):
     url = f'https://api.steampowered.com/IWishlistService/GetWishlist/v1/?steamid={steamid}'
 
     try:
-        response = requests.get(url, timeout=30)
+        response = get(url, timeout=30)
     except Exception as e:
         print(f'Wishlist fetch error: {e}')
         return []
@@ -96,7 +96,7 @@ def get_wishlist_appids(steamid):
     return sorted(appids)
 
 
-def get_game_details(appids):
+def get_game_details(appids, get=requests.get):
     """Fetch details for a batch of appids via the IStoreBrowseService GetItems
     API. Returns a ``{appid: GameDetails}`` dict on success, or ``None`` on a
     fetch error (so the caller can tell a failed batch from an empty one)."""
@@ -109,7 +109,7 @@ def get_game_details(appids):
            + urllib.parse.quote(json.dumps(request_json)))
 
     try:
-        response = requests.get(url, timeout=30)
+        response = get(url, timeout=30)
     except Exception as e:
         print(f'GetItems fetch error: {e}')
         return None
@@ -142,18 +142,19 @@ def get_game_details(appids):
     return details
 
 
-def main():
+def main(argv=None, *, get=requests.get, now=None, sleep=time.sleep, out=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('-i', '--id', type=str, required=True)
     parser.add_argument('-d', '--include-dlc', action='store_true')
     parser.add_argument('-f', '--from-date', type=str, default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not args.id.isnumeric():
         print('Steam ID should be numeric.')
-        exit()
+        return 0
 
-    now = datetime.now(_UTC)
+    if now is None:
+        now = datetime.now(_UTC)
     minimum_date = None
     if args.from_date is not None:
         if args.from_date.lower() == 'now':
@@ -163,21 +164,21 @@ def main():
                 minimum_date = datetime.strptime(args.from_date, '%Y-%m-%d').date()
             except ValueError:
                 print(f'Invalid minimum date: "{args.from_date}" (expected YYYY-MM-DD)')
-                exit()
+                return 0
 
-    appids = get_wishlist_appids(args.id)
+    appids = get_wishlist_appids(args.id, get)
 
     # Fetch details in batches. fetch_complete stays True only if every batch
     # succeeded — a partial fetch must not overwrite the outputs.
     fetch_complete = True
     wishlist_data = {}
     for i in range(0, len(appids), _GET_ITEMS_BATCH_SIZE):
-        result = get_game_details(appids[i:i + _GET_ITEMS_BATCH_SIZE])
+        result = get_game_details(appids[i:i + _GET_ITEMS_BATCH_SIZE], get)
         if result is None:
             fetch_complete = False
             continue
         wishlist_data.update(result)
-        time.sleep(3)
+        sleep(3)
 
     # Classify every game and build the calendar.
     records = []
@@ -208,13 +209,13 @@ def main():
     records.sort(key=lambda r: r['appid'])
 
     # File outputs — atomic, and only when the fetch was complete.
-    output_folder = Path('output')
+    output_folder = Path('output') if out is None else out
     output_folder.mkdir(exist_ok=True)
 
     if not fetch_complete or not appids:
         print(f'Incomplete fetch (complete={fetch_complete}, wishlisted={len(appids)}); '
               'keeping previous outputs.')
-        return
+        return 0
 
     dated = [r for r in records if r['date']]
     payload = {
@@ -242,7 +243,8 @@ def main():
     _atomic_write(str(output_folder / 'concrete.txt'), '\n'.join(concrete) + ('\n' if concrete else ''))
 
     _atomic_write(str(output_folder / 'wishlist.ics'), cal.serialize())
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
