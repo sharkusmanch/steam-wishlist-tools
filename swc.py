@@ -131,7 +131,8 @@ def _write_status(output_folder, now, outcome, error, generation):
 def get_game_details(appids, get=requests.get):
     """Fetch details for a batch of appids via the IStoreBrowseService GetItems
     API. Returns a ``{appid: GameDetails}`` dict on success, or ``None`` on a
-    fetch error (so the caller can tell a failed batch from an empty one)."""
+    fetch error (so the caller can tell a failed batch from an empty one). An
+    item without a non-empty name is left out: it counts as not fetched."""
     request_json = {
         'ids': [{'appid': appid} for appid in appids],
         'context': {'language': 'english', 'country_code': 'US', 'steam_realm': 1},
@@ -162,11 +163,14 @@ def get_game_details(appids, get=requests.get):
         appid = item.get('appid')
         if not appid:
             continue
+        name = item.get('name')
+        if not isinstance(name, str) or not name.strip():
+            continue  # no name: not fetched, so main lists the id in `unfetched` rather than as a game
         release = item.get('release', {})
         ts = release.get('steam_release_date', 0)
         ts_date = datetime.fromtimestamp(ts, tz=_UTC).date() if ts and ts > 0 else None
         details[appid] = GameDetails(
-            name=item.get('name', ''),
+            name=name,
             type=item.get('type', ''),
             display=release.get('coming_soon_display', '') or '',
             ts_date=ts_date,

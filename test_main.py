@@ -37,7 +37,7 @@ class NotJSON(FakeResponse):
 
 
 def make_get(appids, wishlist_status=200, items_status=200, wishlist_body=None,
-             wishlist_raises=False, wishlist_response=None, missing=()):
+             wishlist_raises=False, wishlist_response=None, missing=(), names=None):
     def get(url, **kwargs):
         if 'GetWishlist' in url:
             if wishlist_raises:
@@ -51,8 +51,18 @@ def make_get(appids, wishlist_status=200, items_status=200, wishlist_body=None,
         assert 'GetItems' in url
         query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
         wanted = [i['appid'] for i in json.loads(query['input_json'][0])['ids'] if i['appid'] not in missing]
-        return FakeResponse(items_status, {'response': {'store_items': [store_item(a) for a in wanted]}})
+        items = [store_item(a) for a in wanted]
+        for item in items:  # names: {appid: the name answered, or NO_NAME to leave the field out}
+            if names and item['appid'] in names:
+                if names[item['appid']] is NO_NAME:
+                    del item['name']
+                else:
+                    item['name'] = names[item['appid']]
+        return FakeResponse(items_status, {'response': {'store_items': items}})
     return get
+
+
+NO_NAME = object()
 
 
 def run(tmp_path, get, sleep=lambda seconds: None, argv=('-i', '1')):
@@ -212,3 +222,13 @@ def test_status_is_the_last_file_written(tmp_path, monkeypatch):
     monkeypatch.setattr(os, 'replace', lambda src, dst: (targets.append(str(dst)), real(src, dst))[1])
     assert run(tmp_path, make_get([1001, 1002])) == 0
     assert targets[-1].endswith('status.json')
+
+
+@pytest.mark.parametrize('name', [NO_NAME, None, '', '   '])
+def test_an_item_without_a_name_is_unfetched_not_a_game(tmp_path, name):
+    assert run(tmp_path, make_get([1001, 1002, 1003], names={1002: name})) == 0
+    feed = feed_of(tmp_path)
+    assert [g['appid'] for g in feed['games']] == [1001, 1003]
+    assert feed['unfetched'] == [1002]
+    assert feed['counts'] == {'wishlisted': 3, 'fetched': 2, 'unfetched': 1, 'dated': 2, 'concrete': 2}
+    assert status_of(tmp_path)['outcome'] == 'ok'
