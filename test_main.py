@@ -160,6 +160,9 @@ FAILED_READS = [
     ('NotJSON', dict(wishlist_response=NotJSON(200))),
     ('UnexpectedShape', dict(wishlist_body=[])),
     ('UnexpectedShape', dict(wishlist_body={'response': []})),
+    ('UnexpectedShape', dict(wishlist_body={'response': {'items': [{'id': 5}, 'x']}})),
+    ('UnexpectedShape', dict(wishlist_body={'response': {'items': [{'appid': 1001}, {'name': 'no id'}]}})),
+    ('UnexpectedShape', dict(wishlist_body={'response': {'items': [{'appid': True}]}})),
 ]
 
 

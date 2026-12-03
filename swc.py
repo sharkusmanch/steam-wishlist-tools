@@ -106,12 +106,11 @@ def get_wishlist_appids(steamid, get=requests.get):
         return _failed_read('UnexpectedShape')
 
     appids = set()
-    try:
-        for item in items:
-            if isinstance(item, dict) and 'appid' in item:
-                appids.add(int(item['appid']))
-    except (TypeError, ValueError):
-        return _failed_read('UnexpectedShape')
+    for item in items:
+        appid = item.get('appid') if isinstance(item, dict) else None
+        if not isinstance(appid, int) or isinstance(appid, bool):
+            return _failed_read('UnexpectedShape')
+        appids.add(appid)
     return WishlistRead(True, sorted(appids), None)
 
 
