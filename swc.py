@@ -70,30 +70,63 @@ def _atomic_write(path, text):
 GameDetails = namedtuple('GameDetails', ['name', 'type', 'display', 'ts_date'])
 
 
+WishlistRead = namedtuple('WishlistRead', ['ok', 'appids', 'error'])
+
+
+def _failed_read(error):
+    return WishlistRead(False, [], error)
+
+
 def get_wishlist_appids(steamid, get=requests.get):
+    """Read a wishlist's app ids. ``ok`` is true only for an HTTP 200 whose body
+    is a JSON object with a ``response`` object, so an empty wishlist (``ok``,
+    no ids) can be told from a failed read (``error`` names the class of failure)."""
     url = f'https://api.steampowered.com/IWishlistService/GetWishlist/v1/?steamid={steamid}'
 
     try:
         response = get(url, timeout=30)
     except Exception as e:
         print(f'Wishlist fetch error: {e}')
-        return []
+        return _failed_read('RequestError')
 
     if response.status_code != 200:
         print(f'Wishlist fetch returned HTTP {response.status_code}')
-        return []
+        return _failed_read('HTTPError')
 
     try:
         response_data = response.json()
     except requests.exceptions.JSONDecodeError:
-        return []
+        return _failed_read('NotJSON')
 
-    appids = []
-    items = response_data.get('response', {}).get('items', [])
-    for item in items:
-        if 'appid' in item:
-            appids.append(int(item['appid']))
-    return sorted(appids)
+    if not isinstance(response_data, dict) or not isinstance(response_data.get('response'), dict):
+        return _failed_read('UnexpectedShape')
+
+    items = response_data['response'].get('items', [])
+    if not isinstance(items, list):
+        return _failed_read('UnexpectedShape')
+
+    appids = set()
+    try:
+        for item in items:
+            if isinstance(item, dict) and 'appid' in item:
+                appids.add(int(item['appid']))
+    except (TypeError, ValueError):
+        return _failed_read('UnexpectedShape')
+    return WishlistRead(True, sorted(appids), None)
+
+
+def _generation_in_place(output_folder):
+    """The ``generated_at`` of the wishlist.json already published, or None."""
+    try:
+        generation = json.loads((output_folder / 'wishlist.json').read_text(encoding='utf-8'))['generated_at']
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return generation if isinstance(generation, str) else None
+
+
+def _write_status(output_folder, now, outcome, error, generation):
+    status = {'attempt_at': now.isoformat(), 'outcome': outcome, 'error': error, 'generation': generation}
+    _atomic_write(str(output_folder / 'status.json'), json.dumps(status) + '\n')
 
 
 def get_game_details(appids, get=requests.get):
@@ -166,7 +199,8 @@ def main(argv=None, *, get=requests.get, now=None, sleep=time.sleep, out=None):
                 print(f'Invalid minimum date: "{args.from_date}" (expected YYYY-MM-DD)')
                 return 0
 
-    appids = get_wishlist_appids(args.id, get)
+    wishlist = get_wishlist_appids(args.id, get)
+    appids = wishlist.appids
 
     # Fetch details in batches. fetch_complete stays True only if every batch
     # succeeded — a partial fetch must not overwrite the outputs.
@@ -212,11 +246,14 @@ def main(argv=None, *, get=requests.get, now=None, sleep=time.sleep, out=None):
     output_folder = Path('output') if out is None else out
     output_folder.mkdir(exist_ok=True)
 
-    if not fetch_complete or not appids:
-        print(f'Incomplete fetch (complete={fetch_complete}, wishlisted={len(appids)}); '
-              'keeping previous outputs.')
+    if not wishlist.ok or not fetch_complete:
+        print(f'Incomplete fetch (wishlist_ok={wishlist.ok}, complete={fetch_complete}, '
+              f'wishlisted={len(appids)}); keeping previous outputs.')
+        _write_status(output_folder, now, 'failed', wishlist.error or 'DetailsFetchError',
+                      _generation_in_place(output_folder))
         return 0
 
+    unfetched = sorted(set(appids) - set(wishlist_data))
     dated = [r for r in records if r['date']]
     payload = {
         'generated_at': now.isoformat(),
@@ -224,9 +261,11 @@ def main(argv=None, *, get=requests.get, now=None, sleep=time.sleep, out=None):
         'counts': {
             'wishlisted': len(appids),
             'fetched': len(wishlist_data),
+            'unfetched': len(unfetched),
             'dated': len(dated),
             'concrete': sum(1 for r in records if r['kind'] == 'concrete'),
         },
+        'unfetched': unfetched,
         'games': records,
     }
     _atomic_write(str(output_folder / 'wishlist.json'),
@@ -243,6 +282,7 @@ def main(argv=None, *, get=requests.get, now=None, sleep=time.sleep, out=None):
     _atomic_write(str(output_folder / 'concrete.txt'), '\n'.join(concrete) + ('\n' if concrete else ''))
 
     _atomic_write(str(output_folder / 'wishlist.ics'), cal.serialize())
+    _write_status(output_folder, now, 'ok', None, payload['generated_at'])
     return 0
 
 
