@@ -89,3 +89,15 @@ def test_invalid_id_exits_zero_and_writes_nothing(tmp_path):
 def test_invalid_from_date_exits_zero_and_writes_nothing(tmp_path):
     assert run(tmp_path, make_get([1001]), argv=('-i', '1', '-f', 'soon')) == 0
     assert list(tmp_path.iterdir()) == []
+
+
+def test_existing_feed_shape_is_pinned(tmp_path):
+    assert run(tmp_path, make_get([1001, 1002])) == 0
+
+    payload = json.loads((tmp_path / 'wishlist.json').read_text(encoding='utf-8'))
+    assert list(payload) == ['generated_at', 'steam_id', 'counts', 'games']
+    assert list(payload['counts']) == ['wishlisted', 'fetched', 'dated', 'concrete']
+    assert list(payload['games'][0]) == ['appid', 'name', 'type', 'kind', 'date', 'display']
+    assert (tmp_path / 'successful.txt').read_text(encoding='utf-8') == (
+        'Example Game 1001\t\t2026-08-03\nExample Game 1002\t\t2026-05-05\n')
+    assert (tmp_path / 'concrete.txt').read_text(encoding='utf-8') == 'Example Game 1001\t\t2026-08-03\n'
