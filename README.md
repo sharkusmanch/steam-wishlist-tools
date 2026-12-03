@@ -21,6 +21,10 @@ python swc.py -i <steam_id> [-d] [-f <YYYY-MM-DD|now>]
 | `-d`, `--include-dlc` | include DLC in `wishlist.ics` |
 | `-f`, `--from-date` | only include games releasing on/after this date (`now` = today) |
 
+With `--from-date`, the games it filters out are in neither `games` nor `unfetched`,
+so a collector cannot prove the inventory complete: don't use it for a feed that the
+game library collects.
+
 Only `ics` and `requests` are required (`pip install -r requirements.txt`).
 Your Steam profile (and wishlist) must be public.
 
@@ -30,7 +34,7 @@ Your Steam profile (and wishlist) must be public.
   resolved `date`, and Steam's raw `display` token. Sorted by appid. Top-level key
   order: `generated_at`, `steam_id`, `counts`, `unfetched`, `games`. `counts` is
   `wishlisted`, `fetched`, `unfetched`, `dated`, `concrete`. `unfetched` lists the
-  wishlisted app ids Steam returned no details for (`[]` when none), and
+  wishlisted app ids Steam returned no details, or no name, for (`[]` when none), and
   `counts.unfetched` is its length. A wishlist Steam reports as empty is real: it
   publishes a feed with `games: []`.
 - **`successful.txt`** — name-sorted `Game<TAB>date` for every dated game.
