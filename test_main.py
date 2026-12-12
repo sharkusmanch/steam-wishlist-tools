@@ -232,3 +232,193 @@ def test_an_item_without_a_name_is_unfetched_not_a_game(tmp_path, name):
     assert feed['unfetched'] == [1002]
     assert feed['counts'] == {'wishlisted': 3, 'fetched': 2, 'unfetched': 1, 'dated': 2, 'concrete': 2}
     assert status_of(tmp_path)['outcome'] == 'ok'
+
+
+# --- pinned bytes, `-f now`, and the gaps between the writes -------------------------
+
+PINNED_JSON = (
+    '{\n'
+    '  "generated_at": "2026-06-06T12:00:00+00:00",\n'
+    '  "steam_id": "1",\n'
+    '  "counts": {\n'
+    '    "wishlisted": 2,\n'
+    '    "fetched": 2,\n'
+    '    "unfetched": 0,\n'
+    '    "dated": 2,\n'
+    '    "concrete": 1\n'
+    '  },\n'
+    '  "unfetched": [],\n'
+    '  "games": [\n'
+    '    {\n'
+    '      "appid": 1001,\n'
+    '      "name": "Example Game 1001",\n'
+    '      "type": "game",\n'
+    '      "kind": "concrete",\n'
+    '      "date": "2026-08-03",\n'
+    '      "display": "date_full"\n'
+    '    },\n'
+    '    {\n'
+    '      "appid": 1002,\n'
+    '      "name": "Example Game 1002",\n'
+    '      "type": "game",\n'
+    '      "kind": "released",\n'
+    '      "date": "2026-05-05",\n'
+    '      "display": ""\n'
+    '    }\n'
+    '  ]\n'
+    '}\n'
+)
+# The calendar has no trailing line break: the library's serialize() ends at END:VCALENDAR.
+PINNED_ICS = (
+    'BEGIN:VCALENDAR\r\n'
+    'VERSION:2.0\r\n'
+    'PRODID:SteamWishlistCalendar\r\n'
+    'BEGIN:VEVENT\r\n'
+    'DTSTART;VALUE=DATE:20260803\r\n'
+    'DTEND;VALUE=DATE:20260804\r\n'
+    'SUMMARY:Example Game 1001\r\n'
+    'UID:1001\r\n'
+    'DESCRIPTION:https://store.steampowered.com/app/1001\r\n'
+    'DTSTAMP:20260606T120000Z\r\n'
+    'CATEGORIES:game_release\r\n'
+    'END:VEVENT\r\n'
+    'BEGIN:VEVENT\r\n'
+    'DTSTART;VALUE=DATE:20260505\r\n'
+    'DTEND;VALUE=DATE:20260506\r\n'
+    'SUMMARY:Example Game 1002\r\n'
+    'UID:1002\r\n'
+    'DESCRIPTION:https://store.steampowered.com/app/1002\r\n'
+    'DTSTAMP:20260606T120000Z\r\n'
+    'CATEGORIES:game_release\r\n'
+    'END:VEVENT\r\n'
+    'END:VCALENDAR'
+)
+
+
+@pytest.fixture
+def fixed_dtstamp():
+    """The ics library stamps each event with the wall clock, not with ``now``; fix it at NOW."""
+    from ics.event import default_dtstamp_factory
+    token = default_dtstamp_factory.set(lambda: NOW)
+    yield
+    default_dtstamp_factory.reset(token)
+
+
+def test_the_bytes_of_all_four_files_are_pinned(tmp_path, fixed_dtstamp):
+    assert run(tmp_path, make_get([1001, 1002])) == 0
+
+    assert (tmp_path / 'wishlist.json').read_bytes() == PINNED_JSON.encode('utf-8')
+    assert (tmp_path / 'successful.txt').read_bytes() == (
+        b'Example Game 1001\t\t2026-08-03\nExample Game 1002\t\t2026-05-05\n')
+    assert (tmp_path / 'concrete.txt').read_bytes() == b'Example Game 1001\t\t2026-08-03\n'
+    assert (tmp_path / 'wishlist.ics').read_bytes() == PINNED_ICS.encode('utf-8')
+    assert (tmp_path / 'status.json').read_bytes() == (
+        b'{"attempt_at": "2026-06-06T12:00:00+00:00", "outcome": "ok", "error": null, '
+        b'"generation": "2026-06-06T12:00:00+00:00"}\n')
+
+
+def test_from_date_now_drops_what_was_released_before_today(tmp_path):
+    assert run(tmp_path, make_get([1001, 1002]), argv=('-i', '1', '-f', 'now')) == 0
+
+    feed = feed_of(tmp_path)
+    assert [g['appid'] for g in feed['games']] == [1001]  # 1002 came out 2026-05-05, before NOW
+    assert feed['counts']['wishlisted'] == 2  # the wishlist itself is not filtered
+    assert feed['counts']['fetched'] == 2
+    assert feed['counts']['dated'] == 1
+    assert (tmp_path / 'successful.txt').read_text(encoding='utf-8') == 'Example Game 1001\t\t2026-08-03\n'
+    assert 'UID:1002' not in (tmp_path / 'wishlist.ics').read_text(encoding='utf-8')
+
+
+def test_from_date_now_is_case_insensitive_and_keeps_a_game_released_today(tmp_path):
+    release_day = datetime(2026, 8, 3, 23, 59, 0, tzinfo=timezone.utc)  # 1001 comes out this day
+
+    assert swc.main(['-i', '1', '-f', 'NOW'], get=make_get([1001]), now=release_day,
+                    sleep=lambda s: None, out=tmp_path) == 0
+
+    assert [g['appid'] for g in feed_of(tmp_path)['games']] == [1001]
+
+
+def refuse_writing(monkeypatch, name, failure):
+    """Make ``_atomic_write`` raise ``failure`` for the file called ``name``; the rest are written."""
+    real = swc._atomic_write
+
+    def refusing(path, text):
+        if os.path.basename(path) == name:
+            raise failure
+        real(path, text)
+
+    monkeypatch.setattr(swc, '_atomic_write', refusing)
+
+
+def test_an_error_after_the_feed_is_written_leaves_a_new_feed_beside_the_old_status(
+        tmp_path, monkeypatch):
+    run(tmp_path, make_get([1001]))  # an earlier run, 15 minutes before
+    old_status = (tmp_path / 'status.json').read_bytes()
+    old_text = (tmp_path / 'successful.txt').read_bytes()
+    later = datetime(2026, 6, 6, 12, 15, 0, tzinfo=timezone.utc)
+    refuse_writing(monkeypatch, 'successful.txt', RuntimeError('boom'))
+
+    with pytest.raises(RuntimeError):  # uncaught: the process exits non-zero with a traceback
+        swc.main(['-i', '1'], get=make_get([1001, 1002]), now=later, sleep=lambda s: None,
+                 out=tmp_path)
+
+    assert feed_of(tmp_path)['generated_at'] == later.isoformat()  # the new feed is in place
+    assert feed_of(tmp_path)['counts']['wishlisted'] == 2
+    assert (tmp_path / 'status.json').read_bytes() == old_status  # the status is the earlier run's
+    assert status_of(tmp_path)['generation'] == NOW.isoformat()
+    assert (tmp_path / 'successful.txt').read_bytes() == old_text  # and the rest are still old
+    assert not [p for p in tmp_path.iterdir() if p.suffix == '.tmp']
+
+
+def test_a_status_that_cannot_be_written_after_the_data_leaves_the_old_status_beside_new_data(
+        tmp_path, monkeypatch):
+    run(tmp_path, make_get([1001]))
+    old_status = (tmp_path / 'status.json').read_bytes()
+    later = datetime(2026, 6, 6, 12, 15, 0, tzinfo=timezone.utc)
+    refuse_writing(monkeypatch, 'status.json', OSError('disk full'))
+
+    with pytest.raises(OSError):  # not caught: the run exits non-zero
+        swc.main(['-i', '1'], get=make_get([1001, 1002]), now=later, sleep=lambda s: None,
+                 out=tmp_path)
+
+    assert feed_of(tmp_path)['generated_at'] == later.isoformat()
+    assert feed_of(tmp_path)['counts']['wishlisted'] == 2
+    assert (tmp_path / 'successful.txt').read_text(encoding='utf-8') == (
+        'Example Game 1001\t\t2026-08-03\nExample Game 1002\t\t2026-05-05\n')
+    assert (tmp_path / 'status.json').read_bytes() == old_status
+
+
+def test_an_unhandled_error_before_any_write_leaves_the_previous_ok_status(tmp_path):
+    run(tmp_path, make_get([1001]))
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def exploding_sleep(seconds):
+        raise RuntimeError('boom')
+
+    with pytest.raises(RuntimeError):
+        run(tmp_path, make_get([1001, 1002]), sleep=exploding_sleep)
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before  # no failed status
+    assert status_of(tmp_path)['outcome'] == 'ok'
+
+
+@pytest.mark.parametrize('previous', [
+    '{"generated_at": null}',
+    '{"generated_at": 5}',
+    '{"generated_at": true}',
+    '{"generated_at": ["2026-06-06T12:00:00+00:00"]}',
+    '{"generated_at": {"at": "x"}}',
+    '{"steam_id": "1"}',
+    '[1, 2]',
+    '"a string"',
+    'null',
+    '5',
+], ids=['null', 'int', 'bool', 'list', 'dict', 'no-key', 'top-list', 'top-string', 'top-null', 'top-int'])
+def test_a_previous_feed_without_a_string_generated_at_gives_a_null_generation(tmp_path, previous):
+    (tmp_path / 'wishlist.json').write_text(previous, encoding='utf-8')
+
+    assert run(tmp_path, make_get([1001], wishlist_status=500)) == 0
+
+    assert status_of(tmp_path) == {'attempt_at': NOW.isoformat(), 'outcome': 'failed',
+                                   'error': 'HTTPError', 'generation': None}
+    assert (tmp_path / 'wishlist.json').read_text(encoding='utf-8') == previous  # left alone
